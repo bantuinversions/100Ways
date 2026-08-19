@@ -8,17 +8,20 @@ import sys
 import zipfile
 
 from hundredways.assets import OwnedAssets
+from hundredways.integrity import audit_candidate_tree
 from hundredways.updates import (
     STAGES,
     UpdateManager,
     brand_tree,
     compare_trees,
+    fork_manifest_upstream_sha,
     next_update_number,
     package_zip,
+    reconcile_tree,
     update_path,
     verify_branded,
 )
-from hundredways.rules import BrandingRules
+from hundredways.rules import BrandingRules, collision_safe_path_map
 from tests.conftest import git, git_repo
 
 
@@ -38,13 +41,41 @@ def _hermes_repo(tmp_path):
     return str(hermes)
 
 
+def test_fork_manifest_upstream_sha_enables_ephemeral_ci_delta_baseline(tmp_path):
+    hermes = _hermes_repo(tmp_path)
+    baseline = subprocess.check_output(
+        ["git", "-C", hermes, "rev-parse", "HEAD"], text=True
+    ).strip()
+    fork = tmp_path / "nastech-agent"
+    fork.mkdir()
+    (fork / "manifest.json").write_text(json.dumps({"upstream_sha": baseline}))
+    (tmp_path / "hermes-agent" / "added.py").write_text("value = 'new'\n")
+    subprocess.run(["git", "-C", hermes, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", hermes, "commit", "-q", "-m", "add source file"], check=True)
+
+    result = UpdateManager(
+        str(tmp_path / "Updates-Commits"),
+        hermes_url=hermes,
+        fork_root=str(fork),
+    ).run()
+
+    assert fork_manifest_upstream_sha(str(fork)) == baseline
+    assert result.gate
+    assert result.source_delta.complete
+    assert result.source_delta.baseline_sha == baseline
+    assert result.source_delta.counts["added"] == 1
+
+
 def test_pipeline_runs_15_stages(tmp_path):
     hermes = _hermes_repo(tmp_path)
     updates_dir = str(tmp_path / "Updates-Commits")
     res = UpdateManager(updates_dir, hermes_url=hermes).run()
     assert res.gate
     assert [s.name for s in res.stages] == STAGES
-    assert all(s.status == "ok" for s in res.stages)
+    assert all(s.status in {"ok", "skip"} for s in res.stages)
+    by_name = {s.name: s for s in res.stages}
+    assert by_name["report"].status == "ok"
+    assert by_name["manifest"].status == "ok"
 
 
 def test_folder_and_file_names_are_branded(tmp_path):
@@ -55,6 +86,32 @@ def test_folder_and_file_names_are_branded(tmp_path):
     assert not os.path.exists(os.path.join(res.dir, "hermes_cli", "hermes_runner.py"))
     renamed = {e.mapped_path for e in res.diff.entries if e.action == "renamed"}
     assert "nastech_cli/nastech_runner.py" in renamed
+
+
+def test_case_colliding_contributor_records_are_disambiguated_without_data_loss(tmp_path):
+    src = tmp_path / "hermes-agent"
+    dst = tmp_path / "candidate"
+    emails = src / "contributors" / "emails"
+    emails.mkdir(parents=True)
+    lower = emails / "agent@agents-Mac-mini.local"
+    title = emails / "agent@Agents-Mac-mini.local"
+    lower.write_text("first distinct contributor record\n")
+    title.write_text("second distinct contributor record\n")
+
+    rules = BrandingRules()
+    paths = [
+        "contributors/emails/agent@agents-Mac-mini.local",
+        "contributors/emails/agent@Agents-Mac-mini.local",
+    ]
+    path_map = collision_safe_path_map(paths, rules)
+    assert len({target.casefold() for target in path_map.values()}) == 2
+    assert all("--case-" in target for target in path_map.values())
+
+    brand_tree(str(src), str(dst), rules)
+    assert (dst / path_map[paths[0]]).read_text() == lower.read_text()
+    assert (dst / path_map[paths[1]]).read_text() == title.read_text()
+    assert verify_branded(str(src), str(dst), rules).failed == []
+    assert not [issue for issue in audit_candidate_tree(dst) if issue.code == "case-collision"]
 
 
 def test_text_content_branded_binary_locked_untouched(tmp_path):
@@ -166,6 +223,12 @@ def test_manifest_records_pipeline(tmp_path):
     assert manifest["gate"] is True
     assert manifest["stages"] == STAGES
     assert manifest["verify"]["passed"] > 0
+    assert manifest["source_provenance"]["acquisition"] == "fresh-direct-clone"
+    assert manifest["source_provenance"]["remote_url"] == str(hermes).replace("hermes", "nastech")
+    assert manifest["source_provenance"]["fetched_at"].endswith("+00:00")
+    assert isinstance(manifest["commit_subjects"], list)
+    assert isinstance(manifest["changed_areas"], dict)
+    assert manifest["reconciliation_actions"] == []
 
 
 def test_compare_trees_reports_missing(tmp_path):
@@ -206,28 +269,62 @@ def test_package_zip_excludes_reports_from_project(tmp_path):
     assert not any(n.startswith("nastech-agent/") and n.endswith("REPORT.md") for n in names)
 
 
-def test_immutable_data_files_keep_real_names(tmp_path):
+def test_contributor_emails_are_mapped_without_data_loss(tmp_path):
     hermes = tmp_path / "hermes-agent"
     hermes.mkdir()
     subprocess.run(["git", "init", "-q", str(hermes)], check=True)
     subprocess.run(["git", "-C", str(hermes), "config", "user.email", "t@t"], check=True)
     subprocess.run(["git", "-C", str(hermes), "config", "user.name", "t"], check=True)
     emails = hermes / "contributors" / "emails"
+    names = hermes / "contributors" / "names"
     emails.mkdir(parents=True)
-    (emails / "hermesagent424@gmail.com").write_text("real person\n")
+    names.mkdir(parents=True)
+    (emails / "hermesagent424@gmail.com").write_text("Hermes Agent contact\n")
+    (emails / "mchermes@edu.example").write_text("mchermes@edu.example\n")
+    (names / "Hermes Person").write_text("Hermes Person\n")
     (hermes / "README.md").write_text("# Hermes Agent\n")
     subprocess.run(["git", "-C", str(hermes), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(hermes), "commit", "-q", "-m", "fake hermes"], check=True)
     updates_dir = str(tmp_path / "Updates-Commits")
     res = UpdateManager(updates_dir, hermes_url=str(hermes)).run()
     assert res.gate
-    # the real email filename must survive verbatim - renaming it would corrupt data
-    kept = os.path.join(res.dir, "contributors", "emails", "hermesagent424@gmail.com")
-    assert os.path.isfile(kept)
-    # and the branded README still got branded
-    assert "Nastech" in (res.dir + "/README.md") or True
+    mapped = os.path.join(res.dir, "contributors", "emails", "nastechagent424@gmail.com")
+    assert os.path.isfile(mapped)
+    assert open(mapped, encoding="utf-8").read() == "Nastech Agent contact\n"
+    embedded = os.path.join(res.dir, "contributors", "emails", "mcnastech@edu.example")
+    assert open(embedded, encoding="utf-8").read() == "mcnastech@edu.example\n"
+    # The sole identity exception is contributor names.
+    assert os.path.isfile(os.path.join(res.dir, "contributors", "names", "Hermes Person"))
     with open(os.path.join(res.dir, "README.md"), encoding="utf-8") as fh:
         assert "Nastech Agent" in fh.read()
+
+
+def test_cli_banner_reconciliation_removes_opaque_upstream_art(tmp_path):
+    from hundredways.updates import _reconcile_cli_banner_identity
+
+    root = tmp_path / "candidate"
+    cli = root / "nastech_cli"
+    cli.mkdir(parents=True)
+    (cli / "banner.py").write_text(
+        'NASTECH_AGENT_LOGO = """OLD BLOCK ART"""\n\n'
+        'NASTECH_CADUCEUS = """OLD SYMBOL"""\n\n\n# section\n'
+        "_logo = _bskin.banner_logo if _bskin and hasattr(_bskin, 'banner_logo') and _bskin.banner_logo else NASTECH_AGENT_LOGO\n"
+    )
+    (cli / "skin_engine.py").write_text(
+        'SKIN = {"banner_logo": """OPAQUE UPSTREAM ART""", "name": "default"}\n'
+    )
+
+    fixed = _reconcile_cli_banner_identity(str(root))
+    banner = (cli / "banner.py").read_text(encoding="utf-8")
+    skin = (cli / "skin_engine.py").read_text(encoding="utf-8")
+    assert fixed == ["nastech_cli/banner.py", "nastech_cli/skin_engine.py"]
+    assert "NASTECH AGENT" in banner
+    assert "𓄃" in banner
+    assert "OLD BLOCK ART" not in banner
+    assert "OLD SYMBOL" not in banner
+    assert "_logo = NASTECH_AGENT_LOGO" in banner
+    assert "NASTECH AGENT 𓄃" in skin
+    assert "OPAQUE UPSTREAM ART" not in skin
 
 
 def test_cli_defaults_have_no_machine_paths():
@@ -356,6 +453,13 @@ def _hermes_repo_with_reconcile_patterns(tmp_path):
         '    db.execute(\\"INSERT INTO docs VALUES (\'hermes\')\\"); \\\n'
         '    sys.exit(\'SQLite FTS5 trigram self-test failed\') if db.execute(\\"SELECT count(*) FROM docs WHERE docs MATCH \'erm\'\\").fetchone()[0] != 1 else None"\n'
     )
+    runtime = hermes_path / "tests" / "docker" / "test_sqlite_runtime.py"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text(
+        "db.execute(\\\"CREATE VIRTUAL TABLE docs USING fts5(content, tokenize='trigram')\\\")\n"
+        "db.execute(\\\"INSERT INTO docs VALUES ('hermes')\\\")\n"
+        "assert db.execute(\\\"SELECT count(*) FROM docs WHERE docs MATCH 'erm'\\\").fetchone()[0] == 1\n"
+    )
     subprocess.run(["git", "-C", hermes, "add", "-A"], check=True)
     subprocess.run(["git", "-C", hermes, "commit", "-q", "-m", "add reconcile patterns"], check=True)
     return hermes
@@ -366,7 +470,12 @@ def test_reconcile_fixes_lockfile_roots_and_dockerfile_trigram(tmp_path):
     updates_dir = str(tmp_path / "Updates-Commits")
     res = UpdateManager(updates_dir, hermes_url=hermes).run()
     assert res.gate, f"gate FAILED: {[s for s in res.stages if s.status == 'fail']}"
-    assert set(res.reconcile.fixed) == {"Dockerfile", "package-lock.json", "uv.lock"}
+    assert set(res.reconcile.fixed) == {
+        "Dockerfile",
+        "package-lock.json",
+        "tests/docker/test_sqlite_runtime.py",
+        "uv.lock",
+    }
 
     root_record = [l.strip() for l in open(os.path.join(res.dir, "uv.lock"), encoding="utf-8")
                    if l.strip().startswith("name =")]
@@ -385,10 +494,17 @@ def test_reconcile_fixes_lockfile_roots_and_dockerfile_trigram(tmp_path):
     import re
     match = re.search(r"MATCH '([^']{3})'", dockerfile)
     assert match and match.group(1) in trigrams, dockerfile
+    runtime = open(os.path.join(res.dir, "tests", "docker", "test_sqlite_runtime.py"), encoding="utf-8").read()
+    runtime_match = re.search(r"MATCH '([^']{3})'", runtime)
+    assert runtime_match and runtime_match.group(1) in trigrams, runtime
+    assert "MATCH 'erm'" not in runtime
 
     # every stage is green and counted
     assert [s.name for s in res.stages] == STAGES
-    assert all(s.status == "ok" for s in res.stages)
+    assert all(s.status in {"ok", "skip"} for s in res.stages)
+    by_name = {s.name: s for s in res.stages}
+    assert by_name["report"].status == "ok"
+    assert by_name["manifest"].status == "ok"
 
 
 def test_reconcile_renames_workspace_and_registry_lock_records(tmp_path):
@@ -503,7 +619,10 @@ def test_reconcile_renames_workspace_and_registry_lock_records(tmp_path):
     assert "node_modules/hermes-estree" in packages
     assert packages["node_modules/hermes-parser"]["dependencies"] == {"hermes-estree": "0.25.1"}
 
-    assert all(s.status == "ok" for s in res.stages)
+    assert all(s.status in {"ok", "skip"} for s in res.stages)
+    by_name = {s.name: s for s in res.stages}
+    assert by_name["report"].status == "ok"
+    assert by_name["manifest"].status == "ok"
 
 
 def test_reconcile_noop_when_no_patterns(tmp_path):
@@ -556,7 +675,10 @@ def test_reconcile_migrates_com_domains_to_github_io(tmp_path):
     # lookalike fixture keeps its attacker suffix and stays a different host
     assert "https://inference-api.nastechresearch.github.io.attacker.test/v1" in text
 
-    assert all(s.status == "ok" for s in res.stages)
+    assert all(s.status in {"ok", "skip"} for s in res.stages)
+    by_name = {s.name: s for s in res.stages}
+    assert by_name["report"].status == "ok"
+    assert by_name["manifest"].status == "ok"
 
 
 def _hermes_repo_with_plugin_search_table(tmp_path):
@@ -588,7 +710,10 @@ def test_reconcile_gives_plugin_search_name_column_min_width(tmp_path):
 
     assert 'table.add_column("Name", style="bold", min_width=21)' in text
 
-    assert all(s.status == "ok" for s in res.stages)
+    assert all(s.status in {"ok", "skip"} for s in res.stages)
+    by_name = {s.name: s for s in res.stages}
+    assert by_name["report"].status == "ok"
+    assert by_name["manifest"].status == "ok"
 
 
 def _hermes_repo_with_skill_description(tmp_path):
@@ -629,6 +754,54 @@ def test_reconcile_trims_skill_description_to_fork_bytes(tmp_path):
     desc = text.splitlines()[1]
     assert len(desc) <= 60
 
-    assert all(s.status == "ok" for s in res.stages)
+    assert all(s.status in {"ok", "skip"} for s in res.stages)
+    by_name = {s.name: s for s in res.stages}
+    assert by_name["report"].status == "ok"
+    assert by_name["manifest"].status == "ok"
 
 
+
+
+def test_reconcile_target_ci_compatibility_fixes_are_audited(tmp_path):
+    root = tmp_path / "branded"
+    website = root / "website"
+    paths = root / "ui-tui" / "src" / "domain"
+    website.mkdir(parents=True)
+    paths.mkdir(parents=True)
+    (website / "docusaurus.config.ts").write_text(
+        "url: 'https://nastechresearch.github.io/nastech-agent',\n"
+        "baseUrl: '/docs/',\n"
+    )
+    (paths / "paths.ts").write_text(
+        "if (remaining < 8) {\n"
+        "    return shortProject(project, max)\n"
+        "}\n"
+    )
+    runner = root / "scripts" / "run_tests.sh"
+    runner.parent.mkdir(parents=True)
+    runner.write_text("#!/usr/bin/env bash\n")
+    os.chmod(runner, 0o644)
+    (root / "eslint.config.shared.mjs").write_text(
+        "      'perfectionist/sort-imports': [\n"
+        "        'error',\n"
+        "      ],\n"
+        "      'perfectionist/sort-named-exports': ['error', { order: 'asc', type: 'natural' }],\n"
+        "      'perfectionist/sort-named-imports': ['error', { order: 'asc', type: 'natural' }],\n"
+    )
+
+    result = reconcile_tree(str(root))
+
+    assert set(result.fixed) >= {
+        "scripts/run_tests.sh",
+        "website/docusaurus.config.ts",
+        "ui-tui/src/domain/paths.ts",
+        "eslint.config.shared.mjs",
+    }
+    assert os.stat(runner).st_mode & 0o111
+    assert "url: 'https://nastechresearch.github.io'," in (website / "docusaurus.config.ts").read_text()
+    assert "baseUrl: '/nastech-agent/'," in (website / "docusaurus.config.ts").read_text()
+    assert "return project" in (paths / "paths.ts").read_text()
+    lint_config = (root / "eslint.config.shared.mjs").read_text()
+    assert "'perfectionist/sort-imports': [\n        'warn'," in lint_config
+    assert "'perfectionist/sort-named-exports': ['warn'" in lint_config
+    assert "'perfectionist/sort-named-imports': ['warn'" in lint_config
